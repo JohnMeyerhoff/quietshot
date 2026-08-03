@@ -1,0 +1,9 @@
+# SwiftPM build output for menubar/
+.build/
+*.xcodeproj
+
+# Your own app roster — it names your apps and your paths, and is per-machine.
+# The committed file is quietshot-apps.conf.example.
+quietshot-apps.conf
+
+.DS_Store

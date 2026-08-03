@@ -1,0 +1,35 @@
+# quietshot-apps.conf — the Mac apps quietshot knows how to photograph.
+#
+# Copy this to `quietshot-apps.conf` in your project (or point $QUIETSHOT_APPS
+# at it) and add one line per app:
+#
+#   <name> | <window owner> | <launch target>
+#
+#   name           what you type: `quietshot run <name> …`
+#   window owner   the CGWindow owner name, i.e. what the *window* is called.
+#                  NOT the target name and NOT the bundle id: an app whose
+#                  executable is `myappMac` may well own windows called "MyApp".
+#                  Run `quietshot owners` while it is on screen and copy what
+#                  you see — guessing costs one failed run per app.
+#   launch target  an executable, a .app bundle, or `-` for capture-only.
+#                  Several candidates may be listed, separated by spaces;
+#                  globs are allowed and the newest match wins, which is how
+#                  you point at a DerivedData build without hardcoding a hash.
+#
+# Paths are relative to this file. `~` works. A `-` target still supports
+# `list` and `capture` against a running instance; only `run` (launch → wait →
+# shoot → quit) needs a real path.
+#
+# SwiftPM apps get `--build` for free — a target under `.build/debug/` implies
+# `swift build --package-path <that package>`. Bundles do not.
+
+# A SwiftPM executable, run straight from the build directory.
+myapp      | MyApp     | .build/debug/MyApp
+
+# An Xcode app. Bundles are launched with `open -g` (which never brings them to
+# the front); a sandboxed app launched any other way gets no container from
+# LaunchServices and silently never shows a window.
+mymacapp   | MyMacApp  | ~/Library/Developer/Xcode/DerivedData/MyMacApp-*/Build/Products/Debug/MyMacApp.app
+
+# An app you start yourself — `quietshot capture othertool shot.png` still works.
+othertool  | OtherTool | -

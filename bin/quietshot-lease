@@ -1,0 +1,387 @@
+#!/bin/bash
+# quietshot-lease — one lease for the screen, because focus is a resource with
+# exactly one slot.
+#
+# A machine can have many CPUs and one display: one keyboard focus, one
+# frontmost app, one human. Two processes driving Mac UI at the same time is the
+# same class of bug as two test runs sharing one device, only louder — a window
+# is raised while the other is mid-screenshot, a ⌘⏎ lands in the wrong app, and
+# both blame flaky automation.
+#
+#   quietshot-lease with --owner <id> [opts] -- <command…>
+#   quietshot-lease reserve --owner <id> [opts]
+#   quietshot-lease release --owner <id>
+#   quietshot-lease status | waiters | reap | idle
+#   quietshot-lease pause | resume
+#
+# `with` is the form to use: it releases on every exit path (success, failure,
+# interrupt), heartbeats the lease for as long as the command runs, and passes
+# the exit code through. `reserve`/`release` exist for work that genuinely spans
+# several Bash calls; then `--owner` must be the same string in both.
+#
+# Options (reserve / with):
+#   --owner ID     who is holding it: a session id or a stable task name.
+#                  Required — it is what stops someone releasing your lease.
+#   --label TEXT   what for, shown by `status`
+#   --ttl SECS     lease lifetime (default 900). Leases expire; they do not
+#                  depend on your process staying alive, because every Bash call
+#                  is a fresh shell and a PID lock would mean nothing here.
+#   --wait SECS    how long to queue for the slot (default 600)
+#   --idle SECS    also require the machine to have been idle this long — no
+#                  keystroke, no mouse — before granting. This is the "human is
+#                  AFK" gate: use it for anything that steals focus or types.
+#                  Default 0 (no requirement).
+#
+# A blocked reserve announces itself in `$LEASE_DIR/waiters/`, so "three agents
+# are waiting for you to stop typing for five seconds" is visible rather than
+# guessed at from stalled terminals — `waiters` prints them, and the menu-bar
+# indicator (the menubar/ app in this repo) is a reader of the same directory.
+#
+# `pause` makes the queue grant nothing at all until `resume`: the "not now, I
+# am using this machine" switch. Waiters keep queueing and keep being counted.
+#
+# `idle` prints seconds since the last human input, which is the same signal
+# a careful UI-automation script waits on before it types anything — announcing
+# "stop typing" and firing in the same breath gives nobody a chance to react.
+#
+# Holding this lease is a claim on *focus*, not a permission and not a promise
+# the screen is yours to type into. Capturing a window needs neither (see
+# quietshot); reach for the lease when you raise, resize, activate or
+# send keystrokes.
+set -euo pipefail
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+LEASE_DIR="${QUIETSHOT_LEASE_DIR:-/tmp/quietshot-lease}"
+SLOT="$LEASE_DIR/screen"
+MUTEX="$LEASE_DIR/.mutex"
+WAITERS="$LEASE_DIR/waiters"
+PAUSED="$LEASE_DIR/paused"
+
+DEFAULT_TTL="${QUIETSHOT_TTL:-900}"
+DEFAULT_WAIT="${QUIETSHOT_WAIT:-600}"
+MUTEX_STALE=60
+HEARTBEAT_MAX=14400
+
+now() { date +%s; }
+say() { printf '%s\n' "$*" >&2; }
+die() { printf 'quietshot-lease: %s\n' "$*" >&2; exit 1; }
+
+# Seconds since the last keyboard/mouse event. HIDIdleTime is in nanoseconds.
+#
+# The `|| true` is load-bearing: awk's `exit` closes the pipe, ioreg dies of
+# SIGPIPE, and `pipefail` reports the whole pipeline as failed even though the
+# value was read fine. A `|| echo 0` fallback here printed a *second* line, so
+# idle came out as "0\n0" and every numeric comparison downstream blew up.
+idle_seconds() {
+    local v
+    v=$(ioreg -c IOHIDSystem 2>/dev/null \
+        | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}' || true)
+    [ -n "$v" ] || v=0
+    printf '%s\n' "$v"
+}
+
+acquire_mutex() {
+    mkdir -p "$LEASE_DIR"
+    local deadline held
+    deadline=$(( $(now) + 30 ))
+    while :; do
+        if mkdir "$MUTEX" 2>/dev/null; then
+            now > "$MUTEX/at"
+            return 0
+        fi
+        held="$(cat "$MUTEX/at" 2>/dev/null || echo 0)"
+        if [ $(( $(now) - held )) -gt "$MUTEX_STALE" ]; then
+            say "breaking a stale mutex (held ${MUTEX_STALE}s+)"
+            rm -rf "$MUTEX"
+            continue
+        fi
+        [ "$(now)" -lt "$deadline" ] || die "could not acquire the lease mutex"
+        sleep 0.2
+    done
+}
+release_mutex() { rm -rf "$MUTEX"; }
+
+# `| tail -1`: the last value wins. Belt and braces — a renew rewrites the file
+# rather than appending, but two `expires=` lines would otherwise turn every
+# `$(( expires - now ))` into an arithmetic syntax error, i.e. a lease nobody
+# can read and nobody can reap.
+meta_get() { sed -n "s/^$1=//p" "$SLOT/meta" 2>/dev/null | tail -1 || true; }
+
+meta_rewrite_expiry() {  # <new-expiry>
+    local owner label since
+    owner="$(meta_get owner)"; label="$(meta_get label)"; since="$(meta_get since)"
+    {
+        echo "owner=$owner"
+        echo "label=$label"
+        echo "since=$since"
+        echo "expires=$1"
+    } > "$SLOT/meta"
+}
+
+# ------------------------------------------------------------------ waiters
+# Every blocked reserve announces itself, so "three agents are waiting for you
+# to stop typing for five seconds" is something a human can *see* instead of
+# guessing at from stalled terminals. The menu-bar indicator
+# (the menubar/ app in this repo) is a reader of this directory and of `paused`.
+#
+# The file is refreshed on each poll; a stale one (no refresh for a minute) is
+# a waiter whose process died and is swept.
+
+WAITER_FILE=""
+
+waiter_announce() {  # <owner> <label> <idle-required> <reason>
+    mkdir -p "$WAITERS"
+    WAITER_FILE="$WAITERS/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"
+    {
+        echo "owner=$1"
+        echo "label=$2"
+        echo "idle=$3"
+        echo "reason=$4"
+        echo "since=${WAITER_SINCE:-$(now)}"
+    } > "$WAITER_FILE"
+}
+
+waiter_clear() {
+    [ -n "$WAITER_FILE" ] && rm -f "$WAITER_FILE"
+    WAITER_FILE=""
+}
+
+sweep_waiters() {
+    [ -d "$WAITERS" ] || return 0
+    local f mtime
+    for f in "$WAITERS"/*; do
+        [ -f "$f" ] || continue
+        mtime="$(stat -f %m "$f" 2>/dev/null || echo 0)"
+        if [ $(( $(now) - mtime )) -gt 60 ]; then rm -f "$f"; fi
+    done
+}
+
+is_paused() { [ -f "$PAUSED" ]; }
+
+# Caller must hold the mutex.
+reap_locked() {
+    local expires
+    [ -d "$SLOT" ] || return 0
+    expires="$(meta_get expires)"
+    if [ -z "$expires" ]; then
+        # Created but never written: a crash in between. Give it a grace window.
+        local mtime; mtime="$(stat -f %m "$SLOT" 2>/dev/null || echo 0)"
+        if [ $(( $(now) - mtime )) -gt 120 ]; then
+            say "reaped orphaned screen lease (no meta)"
+            rm -rf "$SLOT"
+        fi
+        return 0
+    fi
+    if [ "$(now)" -ge "$expires" ]; then
+        say "reaped expired lease (owner: $(meta_get owner))"
+        rm -rf "$SLOT"
+    fi
+}
+
+parse_opts() {
+    OWNER=""; LABEL=""; TTL="$DEFAULT_TTL"; WAIT="$DEFAULT_WAIT"; IDLE=0
+    REST=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --owner) OWNER="$2"; shift 2 ;;
+            --label) LABEL="$2"; shift 2 ;;
+            --ttl)   TTL="$2";   shift 2 ;;
+            --wait)  WAIT="$2";  shift 2 ;;
+            --idle)  IDLE="$2";  shift 2 ;;
+            --)      shift; REST=("$@"); break ;;
+            *)       die "unknown option $1" ;;
+        esac
+    done
+    [ -n "$OWNER" ] || die "--owner is required"
+}
+
+cmd_reserve() {
+    parse_opts "$@"
+    local deadline idle_now
+    deadline=$(( $(now) + WAIT ))
+    WAITER_SINCE=$(now)
+    trap waiter_clear EXIT INT TERM
+    while :; do
+        acquire_mutex
+        reap_locked
+        if [ ! -d "$SLOT" ]; then
+            # A paused queue grants nothing at all — that is the whole point of
+            # the menu-bar switch: "not now, I am using the machine".
+            if is_paused; then
+                release_mutex
+                waiter_announce "$OWNER" "$LABEL" "$IDLE" paused
+                if [ "$(now)" -ge "$deadline" ]; then
+                    die "idle queue is paused (resume it from the menu bar) — gave up after ${WAIT}s"
+                fi
+                sleep 2
+                continue
+            fi
+            # Idle gate is checked while holding the mutex, so two waiters can
+            # not both see a quiet machine and both take the slot.
+            idle_now=$(idle_seconds)
+            if [ "$IDLE" -gt 0 ] && [ "$idle_now" -lt "$IDLE" ]; then
+                release_mutex
+                waiter_announce "$OWNER" "$LABEL" "$IDLE" idle
+                if [ "$(now)" -ge "$deadline" ]; then
+                    die "machine never went idle for ${IDLE}s (last input ${idle_now}s ago) — not taking the screen"
+                fi
+                sleep 2
+                continue
+            fi
+            mkdir -p "$SLOT"
+            {
+                echo "owner=$OWNER"
+                echo "label=$LABEL"
+                echo "since=$(now)"
+                echo "expires=$(( $(now) + TTL ))"
+            } > "$SLOT/meta"
+            release_mutex
+            waiter_clear
+            say "screen leased by $OWNER${LABEL:+ ($LABEL)} for ${TTL}s"
+            return 0
+        fi
+        if [ "$(meta_get owner)" = "$OWNER" ]; then
+            # Re-entrant: same owner already holds it, extend rather than block.
+            meta_rewrite_expiry "$(( $(now) + TTL ))"
+            release_mutex
+            waiter_clear
+            return 0
+        fi
+        local holder; holder="$(meta_get owner)"
+        release_mutex
+        waiter_announce "$OWNER" "$LABEL" "$IDLE" "held by $holder"
+        if [ "$(now)" -ge "$deadline" ]; then
+            die "screen still held by $holder after ${WAIT}s"
+        fi
+        sleep 2
+    done
+}
+
+cmd_release() {
+    parse_opts "$@"
+    acquire_mutex
+    if [ -d "$SLOT" ] && [ "$(meta_get owner)" != "$OWNER" ]; then
+        local holder; holder="$(meta_get owner)"
+        release_mutex
+        die "screen is held by $holder, not $OWNER — refusing to release it"
+    fi
+    rm -rf "$SLOT"
+    release_mutex
+    say "screen released by $OWNER"
+}
+
+cmd_renew() {
+    parse_opts "$@"
+    acquire_mutex
+    if [ -d "$SLOT" ] && [ "$(meta_get owner)" = "$OWNER" ]; then
+        echo "expires=$(( $(now) + TTL ))" >> "$SLOT/meta"
+    fi
+    release_mutex
+}
+
+cmd_status() {
+    acquire_mutex; reap_locked; release_mutex
+    sweep_waiters
+    printf 'idle: %ss since last input\n' "$(idle_seconds)"
+    if is_paused; then
+        printf 'queue: PAUSED (%s)\n' "$(sed -n 's/^by=//p' "$PAUSED" 2>/dev/null || echo unknown)"
+    else
+        printf 'queue: running\n'
+    fi
+    if [ -d "$SLOT" ]; then
+        printf 'screen: HELD by %s%s, %ss left\n' \
+            "$(meta_get owner)" \
+            "$([ -n "$(meta_get label)" ] && printf ' (%s)' "$(meta_get label)")" \
+            "$(( $(meta_get expires) - $(now) ))"
+    else
+        printf 'screen: free\n'
+    fi
+    cmd_waiters | sed 's/^/waiting: /'
+}
+
+# One line per waiter: owner<TAB>label<TAB>idle-required<TAB>waiting-seconds<TAB>reason
+cmd_waiters() {
+    sweep_waiters
+    [ -d "$WAITERS" ] || return 0
+    local f
+    for f in "$WAITERS"/*; do
+        [ -f "$f" ] || continue
+        printf '%s\t%s\t%s\t%s\t%s\n' \
+            "$(sed -n 's/^owner=//p' "$f")" \
+            "$(sed -n 's/^label=//p' "$f")" \
+            "$(sed -n 's/^idle=//p' "$f")" \
+            "$(( $(now) - $(sed -n 's/^since=//p' "$f") ))" \
+            "$(sed -n 's/^reason=//p' "$f")"
+    done
+}
+
+cmd_pause() {
+    mkdir -p "$LEASE_DIR"
+    { echo "by=${1:-cli}"; echo "since=$(now)"; } > "$PAUSED"
+    say "idle queue paused — nothing will take the screen until it is resumed"
+}
+
+cmd_resume() {
+    rm -f "$PAUSED"
+    say "idle queue resumed"
+}
+
+cmd_reap() {
+    acquire_mutex; reap_locked; release_mutex
+    [ -d "$SLOT" ] || say "screen lease free"
+}
+
+cmd_with() {
+    parse_opts "$@"
+    [ "${#REST[@]}" -gt 0 ] || die "with: nothing to run — put the command after --"
+    # Copy it out first: cmd_release/cmd_reserve below re-run parse_opts, which
+    # resets REST, and an emptied array under `set -u` is an unbound variable,
+    # not an empty command.
+    local -a CMD=("${REST[@]}")
+
+    local reserve_args=(--owner "$OWNER" --ttl "$TTL" --wait "$WAIT" --idle "$IDLE")
+    if [ -n "$LABEL" ]; then reserve_args+=(--label "$LABEL"); fi
+    cmd_reserve "${reserve_args[@]}"
+
+    # Heartbeat: renew at a third of the TTL, so a long run cannot have its
+    # lease reaped underneath it. Bounded, so a stuck heartbeat is not forever.
+    local stop="$SLOT/heartbeat.stop"
+    rm -f "$stop"
+    (
+        waited=0
+        step=$(( TTL / 3 ))
+        if [ "$step" -lt 5 ]; then step=5; fi
+        while [ ! -f "$stop" ] && [ "$waited" -lt "$HEARTBEAT_MAX" ]; do
+            sleep "$step"; waited=$(( waited + step ))
+            if [ -f "$stop" ]; then break; fi
+            "$SELF" renew --owner "$OWNER" --ttl "$TTL" 2>/dev/null || true
+        done
+    ) &
+    local hb=$!
+
+    set +e
+    "${CMD[@]}"
+    local rc=$?
+    set -e
+
+    touch "$stop" 2>/dev/null || true
+    kill "$hb" 2>/dev/null || true
+    wait "$hb" 2>/dev/null || true
+    cmd_release --owner "$OWNER"
+    return "$rc"
+}
+
+sub="${1:-status}"; [ $# -gt 0 ] && shift || true
+case "$sub" in
+    with)    cmd_with "$@" ;;
+    reserve) cmd_reserve "$@" ;;
+    release) cmd_release "$@" ;;
+    renew)   cmd_renew "$@" ;;
+    status|list) cmd_status ;;
+    waiters) cmd_waiters ;;
+    pause)   cmd_pause "$@" ;;
+    resume)  cmd_resume ;;
+    reap)    cmd_reap ;;
+    idle)    idle_seconds ;;
+    *)       sed -n '2,40p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

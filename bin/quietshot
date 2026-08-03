@@ -1,0 +1,462 @@
+#!/bin/bash
+# quietshot — photograph a Mac app's window without stealing focus, and only
+# when the machine is quiet.
+#
+# App-agnostic: which apps exist, what their windows are called and how to
+# launch them lives in a config file (quietshot-apps.conf), not in here.
+#
+#   quietshot apps                       # what is configured
+#   quietshot owners                     # every on-screen window owner
+#   quietshot list <app>                 # "windowID pid WxH" per window
+#   quietshot capture <app> <out.png> [--resize WxH] [--pid PID]
+#   quietshot run <app> <out.png> [options] [-- <launch args>]
+#
+# `capture` attaches to an app that is already on screen (never launches, never
+# quits). `run` does the whole loop — launch, wait for the window, capture,
+# quit — replacing the shell chain everyone writes once:
+#
+#   (MyApp --screen settings > /tmp/run.log 2>&1 & disown) ; sleep 6 ; screencapture …
+#
+# That `sleep` is a guess: too short and you photograph an empty window, too
+# long and every screen costs six idle seconds. `run` polls for the window
+# instead. (It is also a shape no permission system can allowlist, which is why
+# it exists in the first place — a subshell, a background job and a second
+# command can never match one rule. If an agent runs your screenshots, that
+# matters; if you run them by hand, the polling alone is worth it.)
+#
+# Options for `run`:
+#   --screen NAME    sugar for `-uiScreen NAME` — a common convention for apps
+#                    that read launch arguments to jump to a screen. Ignore it
+#                    and pass your own flags after `--`.
+#   --resize WxH     resize the window before capturing (default 1000x800;
+#                    `--resize ""` leaves it alone)
+#   --settle SECS    extra wait after the window appears, for animations or work
+#                    the app does on first paint (default 1.5)
+#   --timeout SECS   how long to wait for the window at all (default 30)
+#   --keep           leave it running and print the pid, so further shots can be
+#                    taken with `capture <app> … --pid <pid>`
+#   --front          leave the app frontmost while capturing (default: focus is
+#                    handed back to whoever had it, as soon as the window
+#                    exists). Use it only when active window chrome or a focus
+#                    ring is the thing being photographed — it waits for a much
+#                    longer silence first (30 s), because sitting on somebody's
+#                    front window is only acceptable when they are away.
+#   --idle SECS      require this much quiet — no keystroke, no mouse — before
+#                    taking the screen (default 5, or 30 with --front).
+#                    `--idle 0` opts out, for a run that must not wait for a
+#                    human (CI, a headless machine).
+#   --wait SECS      how long to queue for the screen lease (default 600)
+#   --build          `swift build` first (SwiftPM apps only)
+#   --log PATH       app stdout/stderr (default $TMPDIR/quietshot-<app>.log)
+#
+# Examples:
+#   quietshot run myapp shots/settings.png --screen settings
+#   quietshot run myapp /tmp/state.png --settle 8 -- --seed 42 --window compare
+#   quietshot capture myapp /tmp/now.png --resize 1200x900
+#
+# Parallel safety, because a Mac has one screen and several things may want it:
+#
+#   * capturing needs no focus and no raise — `screencapture -l <windowID>`
+#     reads that window's own buffer, so an occluded background window comes out
+#     right (with inactive title-bar chrome, which is the only visible tell);
+#   * `run` takes the single-slot screen lease (`quietshot-lease`) for the
+#     launch, so two runs queue instead of raising windows over each other, and
+#     restores the previous frontmost app the moment its window appears — it
+#     does not sit on your keyboard for the length of a settle;
+#   * `--front` is the exception that keeps focus, and it waits for an idle
+#     machine before taking it;
+#   * it only ever signals a process *it* started — a pre-existing instance of
+#     the same app is never resized, never quit, never touched beyond being read
+#     out of the window list;
+#   * it writes nothing but the PNG and the log.
+#
+# What it cannot protect you from: `capture <app>` without `--pid` resizes the
+# *newest* instance, which may be somebody else's. It says which pid it picked.
+#
+# Requires: macOS, an Xcode toolchain (the window probe is a `swift` script),
+# Screen Recording permission for the terminal, and Accessibility permission if
+# you use --resize.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LEASE="$HERE/quietshot-lease"
+
+# Config discovery, first hit wins. The point is that the roster belongs to
+# *your* project, not to wherever this script happens to be installed.
+#
+#   $QUIETSHOT_APPS                     explicit, beats everything
+#   ./quietshot-apps.conf               the project you are standing in
+#   <repo root>/quietshot-apps.conf     … from anywhere inside that repo
+#   <script dir>/../quietshot-apps.conf a checkout used in place
+find_conf() {
+    if [ -n "${QUIETSHOT_APPS:-}" ]; then printf '%s' "$QUIETSHOT_APPS"; return; fi
+    if [ -f "$PWD/quietshot-apps.conf" ]; then printf '%s' "$PWD/quietshot-apps.conf"; return; fi
+    local top
+    top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    if [ -n "$top" ] && [ -f "$top/quietshot-apps.conf" ]; then
+        printf '%s' "$top/quietshot-apps.conf"; return
+    fi
+    printf '%s' "$HERE/../quietshot-apps.conf"
+}
+CONF="$(find_conf)"
+
+# Paths in the config are relative to the config file, so a roster committed to
+# a repo works from any directory inside it.
+ROOT="$(cd "$(dirname "$CONF")" && pwd)"
+
+die() { echo "error: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- registry ---
+
+conf_rows() {
+    [ -f "$CONF" ] || die "missing $CONF"
+    sed -e 's/#.*//' "$CONF" | awk -F'|' 'NF >= 3 {
+        for (i = 1; i <= 3; i++) { gsub(/^[ \t]+|[ \t]+$/, "", $i) }
+        if ($1 != "") print $1 "|" $2 "|" $3
+    }'
+}
+
+lookup() {  # <app> → sets OWNER, TARGET
+    local row
+    row=$(conf_rows | awk -F'|' -v n="$1" '$1 == n {print; exit}')
+    [ -n "$row" ] || die "unknown app '$1' — configured: $(conf_rows | cut -d'|' -f1 | tr '\n' ' ')"
+    OWNER="${row#*|}"; OWNER="${OWNER%%|*}"
+    TARGET="${row##*|}"
+}
+
+# Window inventory via CoreGraphics: "windowID pid WxH" per line. The owner
+# arrives through the environment so nothing is interpolated into the source.
+#
+# "MyApp 2" is also MyApp: macOS suffixes the owner name of a *second* live
+# copy of the same executable, so an exact match goes blind exactly when it
+# matters, i.e. when a stale copy from an earlier run is still up. Match
+# the bare name and any "<name> <n>" sibling.
+windows_for() {
+    QUIETSHOT_OWNER="$1" swift - << 'EOF'
+import CoreGraphics
+import Foundation
+let owner = ProcessInfo.processInfo.environment["QUIETSHOT_OWNER"] ?? ""
+func isOurs(_ name: String) -> Bool {
+    if name == owner { return true }
+    guard name.hasPrefix(owner + " ") else { return false }
+    let suffix = name.dropFirst(owner.count + 1)
+    return !suffix.isEmpty && suffix.allSatisfy(\.isNumber)
+}
+let opts = CGWindowListOption([.optionOnScreenOnly, .excludeDesktopElements])
+if let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] {
+    for w in list where isOurs((w[kCGWindowOwnerName as String] as? String) ?? "") {
+        let id = w[kCGWindowNumber as String] as? Int ?? 0
+        let pid = w[kCGWindowOwnerPID as String] as? Int ?? 0
+        let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+        let wd = (b["Width"] as? NSNumber)?.intValue ?? 0
+        let ht = (b["Height"] as? NSNumber)?.intValue ?? 0
+        print("\(id) \(pid) \(wd)x\(ht)")
+    }
+}
+EOF
+}
+
+all_owners() {
+    swift - << 'EOF'
+import CoreGraphics
+import Foundation
+let opts = CGWindowListOption([.optionOnScreenOnly, .excludeDesktopElements])
+var seen = Set<String>()
+if let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] {
+    for w in list {
+        if let o = w[kCGWindowOwnerName as String] as? String { seen.insert(o) }
+    }
+}
+for o in seen.sorted() { print(o) }
+EOF
+}
+
+# ------------------------------------------------------------------ focus ---
+#
+# Capturing needs no focus at all: `screencapture -l <windowID>` reads that
+# window's own buffer, so an occluded or background window photographs fine
+# (its title bar just renders inactive). The one thing that *does* grab focus
+# is launching the app — and a session that leaves an app frontmost for four
+# seconds is a session that eats another agent's keystrokes or simulator taps.
+# So `run` remembers who was in front, and hands focus straight back as soon as
+# the window exists. `--front` opts out, for shots where active chrome or a
+# focus ring is the point.
+
+front_pid() {
+    osascript -e 'tell application "System Events" to get unix id of first application process whose frontmost is true' 2>/dev/null || true
+}
+
+restore_front() {
+    [ -n "${1:-}" ] || return 0
+    osascript -e "tell application \"System Events\"
+        set frontmost of (first application process whose unix id is $1) to true
+    end tell" >/dev/null 2>&1 || true
+}
+
+# Absolute path from the caller's cwd, before we go anywhere near the repo root,
+# so `quietshot run myapp shot.png` means what it says from wherever it was typed.
+abs_out() {
+    case "$1" in /*) printf '%s' "$1" ;; *) printf '%s' "$PWD/$1" ;; esac
+}
+
+# ------------------------------------------------------------- the capture ---
+
+# capture_window <owner> <out> <resize> <pid-or-empty>
+capture_window() {
+    local owner="$1" out="$2" resize="$3" pid="$4" wins win
+    wins=$(windows_for "$owner")
+    [ -n "$wins" ] || die "no $owner window on screen"
+    # Default: newest process = highest pid among the windows, so a stale
+    # instance from an earlier session never ends up in the shot.
+    if [ -z "$pid" ]; then
+        pid=$(echo "$wins" | awk '{print $2}' | sort -n | tail -1)
+        # Resizing a window we did not launch is the one thing here another
+        # agent can feel. Say whose window it is before touching it.
+        if [ -n "$resize" ] && [ "$(echo "$wins" | wc -l)" -gt 1 ]; then
+            echo "note: $(echo "$wins" | wc -l | tr -d ' ') $owner instances are up; resizing the newest (pid $pid)" >&2
+        fi
+    fi
+    win=$(echo "$wins" | awk -v p="$pid" '$2 == p {print $1; exit}')
+    [ -n "$win" ] || die "no $owner window for pid $pid"
+
+    if [ -n "$resize" ]; then
+        local w="${resize%%x*}" h="${resize##*x}"
+        # Address the process by unix id so a stale instance is never resized.
+        osascript -e "tell application \"System Events\"
+            tell (first application process whose unix id is $pid)
+                set size of window 1 to {$w, $h}
+            end tell
+        end tell"
+        sleep 1
+    fi
+
+    screencapture -o -x -l "$win" "$out"
+    echo "captured window $win (pid $pid) -> $out"
+}
+
+# ------------------------------------------------------------- subcommands ---
+
+CMD="${1:-}"; [ $# -gt 0 ] && shift || true
+
+case "$CMD" in
+
+apps)
+    printf '%-12s %-16s %s\n' NAME "WINDOW OWNER" LAUNCH
+    conf_rows | while IFS='|' read -r n o t; do
+        [ "$t" = "-" ] && t="(capture only)"
+        printf '%-12s %-16s %s\n' "$n" "$o" "$t"
+    done
+    ;;
+
+owners)
+    all_owners
+    ;;
+
+list)
+    [ $# -ge 1 ] || die "usage: $0 list <app>"
+    lookup "$1"
+    windows_for "$OWNER"
+    ;;
+
+capture)
+    [ $# -ge 2 ] || die "usage: $0 capture <app> <out.png> [--resize WxH] [--pid PID]"
+    APP="$1"; lookup "$1"; shift
+    OUT=$(abs_out "$1"); shift
+    RESIZE=""; PID=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --resize) RESIZE="$2"; shift 2 ;;
+            --pid)    PID="$2"; shift 2 ;;
+            *)        die "unknown option $1" ;;
+        esac
+    done
+    [ -d "$(dirname "$OUT")" ] || die "output directory does not exist: $(dirname "$OUT")"
+    # Photographing is a pure read and takes no lease. Resizing is not — it
+    # moves a window somebody may be looking at — so that path queues like the
+    # rest of the UI work does.
+    if [ -n "$RESIZE" ] && [ -z "${SCREEN_LEASE_OWNER:-}" ]; then
+        LEASE_OWNER="quietshot-$$"
+        "$LEASE" reserve --owner "$LEASE_OWNER" \
+            --label "resize $APP" --ttl 120 --wait 600 --idle 0
+        trap '"$LEASE" release --owner "$LEASE_OWNER" >/dev/null 2>&1 || true' EXIT INT TERM
+    fi
+    capture_window "$OWNER" "$OUT" "$RESIZE" "$PID"
+    ;;
+
+run)
+    [ $# -ge 2 ] || die "usage: $0 run <app> <out.png> [options] [-- <launch args>]"
+    APP="$1"; lookup "$1"; shift
+    OUT=$(abs_out "$1"); shift
+
+    RESIZE="1000x800"; SETTLE="1.5"; TIMEOUT="30"; KEEP=0; BUILD=0; FRONT=0
+    IDLE=""; WAIT="600"
+    LOG="${TMPDIR:-/tmp}/quietshot-$APP.log"
+    ARGS=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --screen)  ARGS+=(-uiScreen "$2"); shift 2 ;;
+            --resize)  RESIZE="$2"; shift 2 ;;
+            --settle)  SETTLE="$2"; shift 2 ;;
+            --timeout) TIMEOUT="$2"; shift 2 ;;
+            --keep)    KEEP=1; shift ;;
+            --front)   FRONT=1; shift ;;
+            --idle)    IDLE="$2"; shift 2 ;;
+            --wait)    WAIT="$2"; shift 2 ;;
+            --build)   BUILD=1; shift ;;
+            --log)     LOG="$2"; shift 2 ;;
+            --)        shift; ARGS+=("$@"); break ;;
+            *)         die "unknown option $1" ;;
+        esac
+    done
+    [ -d "$(dirname "$OUT")" ] || die "output directory does not exist: $(dirname "$OUT")"
+
+    if [ "$TARGET" = "-" ]; then
+        die "$APP has no launch target in mac-apps.conf — start it yourself, then: $0 capture $APP <out.png>"
+    fi
+
+    # A target is one or more whitespace-separated candidates, each of which may
+    # be repo-relative, absolute, ~-rooted, or a glob — Xcode writes into
+    # DerivedData under a hashed directory name, and some apps also keep a
+    # repo-local `-derivedDataPath`. The newest existing match across all
+    # candidates wins, i.e. the build you just made, wherever it landed.
+    NEWEST=""
+    for cand in $TARGET; do
+        case "$cand" in
+            /*)   ;;
+            "~"*) cand="$HOME${cand#\~}" ;;
+            *)    cand="$ROOT/$cand" ;;
+        esac
+        for p in $cand; do
+            [ -e "$p" ] || continue
+            if [ -z "$NEWEST" ] || [ "$p" -nt "$NEWEST" ]; then NEWEST="$p"; fi
+        done
+    done
+    [ -n "$NEWEST" ] || die "nothing matches $TARGET — build $APP first"
+    BIN="$NEWEST"
+    BUNDLE=""
+    case "$BIN" in
+        *.app)
+            # A sandboxed app launched by exec'ing Contents/MacOS/<exe> gets no
+            # container from LaunchServices and never shows a window (a sandboxed app
+            # does exactly this, silently). Bundles go through `open` — and
+            # `open -g` does not activate the app at all, which is better than
+            # activating and handing focus back.
+            BUNDLE="$BIN"
+            BIN="$BIN/Contents/MacOS/$(basename "${BUNDLE%.app}")"
+            ;;
+    esac
+
+    if [ "$BUILD" = 1 ]; then
+        case "$TARGET" in
+            */.build/debug/*)
+                PKG="$ROOT/${TARGET%%/.build/debug/*}"
+                echo "building $APP…"
+                swift build --package-path "$PKG"
+                ;;
+            *) die "--build only works for SwiftPM apps; build $APP the way its app documents" ;;
+        esac
+    fi
+    [ -x "$BIN" ] || die "$BIN not built$([ "${TARGET#*/.build/debug/}" != "$TARGET" ] && echo ' — pass --build')"
+
+    # The screen is a one-slot resource (quietshot-lease): launching
+    # raises a window, and two agents doing that at once is the Mac equivalent
+    # of two agents on one simulator. Queue for it, and release it in cleanup.
+    #
+    # `--front` additionally waits for the machine to be idle — holding focus is
+    # only acceptable when nobody is typing into it. SCREEN_LEASE_OWNER lets a
+    # caller that already holds the lease pass it down instead of deadlocking on
+    # itself.
+    LEASE_OWNER=""
+    if [ -z "${SCREEN_LEASE_OWNER:-}" ]; then
+        LEASE_OWNER="quietshot-$$"
+        # Wait for a quiet keyboard before launching anything. A plain
+        # executable activates itself on launch — that is the window popping up
+        # in front of you mid-sentence — and five seconds of quiet is the
+        # difference between "it appeared while I was typing" and "it appeared
+        # while I was reading". Bundles go through `open -g` and never activate,
+        # but they still queue, so the count in the menu bar stays honest.
+        #
+        # `--front` holds focus for the whole capture, so it asks for a much
+        # longer silence: that one really does need the human to be away.
+        if [ -z "$IDLE" ]; then
+            if [ "$FRONT" = 1 ]; then IDLE=30; else IDLE=5; fi
+        fi
+        "$LEASE" reserve \
+            --owner "$LEASE_OWNER" --label "shot $APP" \
+            --ttl 300 --wait "$WAIT" --idle "$IDLE"
+    fi
+
+    # Who had focus before we barged in — restored the moment the window exists.
+    if [ "$FRONT" = 0 ]; then FRONT_BEFORE=$(front_pid); else FRONT_BEFORE=""; fi
+
+    # Installed BEFORE the launch, not after it: anything that fails in between
+    # would otherwise leave the screen leased for the full TTL and block every
+    # other agent. (It did — a `pgrep` with no match exits 1, `set -e` took the
+    # script down silently, and the next run queued for five minutes.)
+    APP_PID=""
+    cleanup() {
+        if [ "$KEEP" = 0 ] && [ -n "${APP_PID:-}" ] && kill -0 "$APP_PID" 2>/dev/null; then
+            kill "$APP_PID" 2>/dev/null || true
+        fi
+        # Never leave someone else's focus stolen, and never leave the screen
+        # leased by a run that is over.
+        restore_front "${FRONT_BEFORE:-}"
+        if [ -n "${LEASE_OWNER:-}" ]; then
+            "$LEASE" release --owner "$LEASE_OWNER" >/dev/null 2>&1 || true
+        fi
+    }
+    trap cleanup EXIT INT TERM
+
+    if [ -n "$BUNDLE" ]; then
+        # LaunchServices owns the pid, so we learn it by diffing the process
+        # list — not by waiting for a window. An app that launches and never
+        # shows one still has to be cleaned up, and it is a pid we started.
+        # `|| true`: pgrep exits 1 when nothing matches, which is the normal
+        # case (the app is not running yet) and not an error.
+        PRE_PIDS=" $(pgrep -f "$BIN" 2>/dev/null | tr '\n' ' ' || true) "
+        : > "$LOG"
+        open -g -n -a "$BUNDLE" --args "${ARGS[@]+"${ARGS[@]}"}" >> "$LOG" 2>&1 \
+            || die "open failed for $BUNDLE — see $LOG"
+        APP_PID=""
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            APP_PID=$(pgrep -f "$BIN" 2>/dev/null | awk -v pre="$PRE_PIDS" 'index(pre, " " $1 " ") == 0 {print; exit}' || true)
+            if [ -n "$APP_PID" ]; then break; fi
+            sleep 0.25
+        done
+        [ -n "$APP_PID" ] || die "open reported success but no new $APP process appeared — see $LOG"
+    else
+        "$BIN" "${ARGS[@]+"${ARGS[@]}"}" > "$LOG" 2>&1 &
+        APP_PID=$!
+    fi
+
+    # Poll for a window owned by *our* pid — never a fixed sleep. One probe is
+    # ~1 s (a `swift -` compile), which is also the poll interval; a cold launch
+    # is typically 2-4 s.
+    WIN=""
+    DEADLINE=$((SECONDS + TIMEOUT))
+    while [ "$SECONDS" -lt "$DEADLINE" ]; do
+        if [ -n "${APP_PID:-}" ] && ! kill -0 "$APP_PID" 2>/dev/null; then
+            echo "error: $APP exited before showing a window — see $LOG" >&2
+            tail -5 "$LOG" >&2 || true
+            exit 1
+        fi
+        WIN=$(windows_for "$OWNER" | awk -v p="$APP_PID" '$2 == p {print $1; exit}')
+        if [ -n "$WIN" ]; then break; fi
+        sleep 0.3   # guard against a busy loop if the probe ever gets fast
+    done
+    [ -n "$WIN" ] || die "no new $OWNER window after ${TIMEOUT}s — see $LOG"
+
+    # Hand focus back before settling and capturing — neither needs it, and the
+    # settle is the longest part of the run.
+    restore_front "$FRONT_BEFORE"
+
+    sleep "$SETTLE"
+    capture_window "$OWNER" "$OUT" "$RESIZE" "$APP_PID"
+    if [ "$KEEP" = 1 ]; then echo "left running: pid $APP_PID (log: $LOG)"; fi
+    ;;
+
+*)
+    sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac
