@@ -49,6 +49,11 @@
 #   --build          `swift build` first (SwiftPM apps only)
 #   --log PATH       app stdout/stderr (default $TMPDIR/quietshot-<app>.log)
 #
+# Exit codes: 0 success, 1 general failure, 2 usage, 3 `run` found and settled
+# on a window but no screenshot ended up at the output path — screencapture
+# can exit 0 having silently written nothing (Screen Recording permission is
+# the usual cause).
+#
 # Examples:
 #   quietshot run myapp shots/settings.png --screen settings
 #   quietshot run myapp /tmp/state.png --settle 8 -- --seed 42 --window compare
@@ -452,6 +457,17 @@ run)
 
     sleep "$SETTLE"
     capture_window "$OWNER" "$OUT" "$RESIZE" "$APP_PID"
+
+    # screencapture's exit status is not trustworthy: it returns 0 even when it
+    # silently writes nothing, most often because the calling app never got
+    # Screen Recording permission, or because the window closed in the instant
+    # between being listed and being captured. `run` must not report success
+    # over an empty promise — verify the file the caller actually asked for.
+    if [ ! -s "$OUT" ] || [ ! -r "$OUT" ]; then
+        echo "error: $APP showed a window but no screenshot landed at $OUT (screencapture can exit 0 having written nothing — check Screen Recording permission) — see $LOG" >&2
+        exit 3
+    fi
+
     if [ "$KEEP" = 1 ]; then echo "left running: pid $APP_PID (log: $LOG)"; fi
     ;;
 
