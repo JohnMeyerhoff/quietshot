@@ -10,6 +10,7 @@ let package = Package(
     name: "QuietShotMenu",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "QuietShotMenu", path: "Sources/QuietShotMenu")
+        .executableTarget(name: "QuietShotMenu", path: "Sources/QuietShotMenu"),
+        .testTarget(name: "QuietShotMenuTests", dependencies: ["QuietShotMenu"])
     ]
 )

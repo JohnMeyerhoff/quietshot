@@ -44,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct MenuContent: View {
     let state: QueueState
+    @State private var approvalError: String?
 
     var body: some View {
         if state.paused {
@@ -60,12 +61,21 @@ struct MenuContent: View {
         Divider()
 
         ForEach(state.waiters) { waiter in
-            // Not buttons: a waiter is something to look at, not something to
-            // act on. Killing another agent's job from here would be a way to
-            // break a run half-way through with no way to tell it happened.
             Text(describe(waiter))
+            if !state.paused, state.holder == nil, waiter.reason == "idle",
+               waiter.idleRequired > 0, !waiter.token.isEmpty {
+                Button("Process in 1 second (ignore idle) — \(waiter.label.isEmpty ? waiter.owner : waiter.label)") {
+                    do {
+                        try state.expedite(waiter)
+                        approvalError = nil
+                    } catch {
+                        approvalError = error.localizedDescription
+                    }
+                }
+            }
         }
         if !state.waiters.isEmpty { Divider() }
+        if let approvalError { Text("Approval failed: \(approvalError)") }
 
         Text(idleLine)
         if let holder = state.holder {

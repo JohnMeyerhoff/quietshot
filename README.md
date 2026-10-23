@@ -206,10 +206,13 @@ swift run --package-path menubar
 A ⌛ with a number: how many jobs are waiting for you to stop typing. Click it
 for who they are and what they want — and for the **pause** switch, which is the
 "not now, I'm using this machine" button. ⏸ means nothing will take the screen
-until you resume.
+until you resume. For an idle-blocked job, **Process in 1 second (ignore idle)**
+approves only that live waiter once; it does not bypass pause or a held screen.
+The waiter polls about once per second and the approval expires after 30 seconds.
 
-It only ever *writes* the pause flag; the lease script stays the authority, so
-if the indicator is not running everything still works, you just cannot see it.
+The menu writes only human decisions (pause and a per-waiter approval); the
+lease script stays the authority on granting the screen slot. Without the
+indicator, the idle gate and lease still work normally.
 
 ## Gotchas it already knows about
 

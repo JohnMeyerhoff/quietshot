@@ -56,6 +56,7 @@ SLOT="$LEASE_DIR/screen"
 MUTEX="$LEASE_DIR/.mutex"
 WAITERS="$LEASE_DIR/waiters"
 PAUSED="$LEASE_DIR/paused"
+EXPEDITE="$LEASE_DIR/expedite"
 
 DEFAULT_TTL="${QUIETSHOT_TTL:-900}"
 DEFAULT_WAIT="${QUIETSHOT_WAIT:-600}"
@@ -128,6 +129,19 @@ meta_rewrite_expiry() {  # <new-expiry>
 # a waiter whose process died and is swept.
 
 WAITER_FILE=""
+WAITER_TOKEN=""
+
+expedite_file() { printf '%s/%s' "$EXPEDITE" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"; }
+
+# Approve only this live waiter, not a later job that reuses its owner name.
+expedite_approved() {
+    local file token expires
+    file="$(expedite_file "$1")"
+    [ -f "$file" ] || return 1
+    token="$(sed -n 's/^token=//p' "$file" | tail -1)"
+    expires="$(sed -n 's/^expires=//p' "$file" | tail -1)"
+    [ "$token" = "$WAITER_TOKEN" ] && [[ "$expires" =~ ^[0-9]+$ ]] && [ "$expires" -gt "$(now)" ]
+}
 
 waiter_announce() {  # <owner> <label> <idle-required> <reason>
     mkdir -p "$WAITERS"
@@ -138,11 +152,22 @@ waiter_announce() {  # <owner> <label> <idle-required> <reason>
         echo "idle=$3"
         echo "reason=$4"
         echo "since=${WAITER_SINCE:-$(now)}"
+        echo "token=$WAITER_TOKEN"
     } > "$WAITER_FILE"
 }
 
 waiter_clear() {
-    [ -n "$WAITER_FILE" ] && rm -f "$WAITER_FILE"
+    local current_token approval
+    if [ -n "$WAITER_FILE" ] && [ -f "$WAITER_FILE" ]; then
+        current_token="$(sed -n 's/^token=//p' "$WAITER_FILE" | tail -1)"
+        [ "$current_token" != "$WAITER_TOKEN" ] || rm -f "$WAITER_FILE"
+    fi
+    if [ -n "$WAITER_TOKEN" ]; then
+        approval="$(expedite_file "$OWNER")"
+        if [ -f "$approval" ] && [ "$(sed -n 's/^token=//p' "$approval" | tail -1)" = "$WAITER_TOKEN" ]; then
+            rm -f "$approval"
+        fi
+    fi
     WAITER_FILE=""
 }
 
@@ -200,6 +225,7 @@ cmd_reserve() {
     local deadline idle_now
     deadline=$(( $(now) + WAIT ))
     WAITER_SINCE=$(now)
+    WAITER_TOKEN="$$:$WAITER_SINCE:$RANDOM:$RANDOM"
     trap waiter_clear EXIT INT TERM
     while :; do
         acquire_mutex
@@ -213,19 +239,19 @@ cmd_reserve() {
                 if [ "$(now)" -ge "$deadline" ]; then
                     die "idle queue is paused (resume it from the menu bar) — gave up after ${WAIT}s"
                 fi
-                sleep 2
+                sleep 1
                 continue
             fi
             # Idle gate is checked while holding the mutex, so two waiters can
             # not both see a quiet machine and both take the slot.
             idle_now=$(idle_seconds)
-            if [ "$IDLE" -gt 0 ] && [ "$idle_now" -lt "$IDLE" ]; then
+            if [ "$IDLE" -gt 0 ] && [ "$idle_now" -lt "$IDLE" ] && ! expedite_approved "$OWNER"; then
                 release_mutex
                 waiter_announce "$OWNER" "$LABEL" "$IDLE" idle
                 if [ "$(now)" -ge "$deadline" ]; then
                     die "machine never went idle for ${IDLE}s (last input ${idle_now}s ago) — not taking the screen"
                 fi
-                sleep 2
+                sleep 1
                 continue
             fi
             mkdir -p "$SLOT"
@@ -253,7 +279,7 @@ cmd_reserve() {
         if [ "$(now)" -ge "$deadline" ]; then
             die "screen still held by $holder after ${WAIT}s"
         fi
-        sleep 2
+        sleep 1
     done
 }
 

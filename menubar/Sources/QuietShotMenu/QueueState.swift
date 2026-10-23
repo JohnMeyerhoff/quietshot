@@ -13,6 +13,8 @@ struct Waiter: Identifiable, Equatable {
     let waitingSeconds: Int
     /// Why it is still waiting: "paused", "idle", or "held by <owner>".
     let reason: String
+    /// Unique to this waiting invocation; approval must not carry to the next job.
+    let token: String
 }
 
 /// Who currently owns the one screen slot.
@@ -26,8 +28,8 @@ struct Holder: Equatable {
 ///
 /// This is deliberately a *reader* of the same files `quietshot-lease`
 /// writes, not a second implementation of the protocol: the shell script stays
-/// the authority on granting the lease, and this process only ever creates or
-/// deletes `paused`, which is the one thing a human decides.
+/// the authority on granting the lease. This process writes only human decisions:
+/// the pause flag and a single-use approval for a named waiting job.
 @Observable
 final class QueueState {
     private(set) var waiters: [Waiter] = []
@@ -49,6 +51,7 @@ final class QueueState {
 
     private var waitersDir: URL { leaseDir.appendingPathComponent("waiters") }
     private var pausedFile: URL { leaseDir.appendingPathComponent("paused") }
+    private var expediteDir: URL { leaseDir.appendingPathComponent("expedite") }
     private var slotMeta: URL { leaseDir.appendingPathComponent("screen/meta") }
 
     // MARK: Reading
@@ -100,13 +103,14 @@ final class QueueState {
                 label: f["label"] ?? "",
                 idleRequired: f["idle"].flatMap(Int.init) ?? 0,
                 waitingSeconds: max(0, now - (f["since"].flatMap(Int.init) ?? now)),
-                reason: f["reason"] ?? ""
+                reason: f["reason"] ?? "",
+                token: f["token"] ?? ""
             )
         }
         .sorted { $0.waitingSeconds > $1.waitingSeconds }
     }
 
-    // MARK: The one thing a human decides
+    // MARK: Human decisions
 
     func setPaused(_ value: Bool) {
         if value {
@@ -116,6 +120,28 @@ final class QueueState {
         } else {
             try? FileManager.default.removeItem(at: pausedFile)
         }
+        refresh()
+    }
+
+    /// Waive idle once for this live waiter; the shell still owns the screen slot.
+    func expedite(_ waiter: Waiter) throws {
+        let safeOwner = String(waiter.owner.map { character in
+            character.isASCII && (character.isLetter || character.isNumber || "._-".contains(character))
+                ? character : "_"
+        })
+        let waiterFile = waitersDir.appendingPathComponent(safeOwner)
+        let fields = Self.fields(of: waiterFile)
+        let mtime = try? waiterFile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        guard !waiter.token.isEmpty, waiter.idleRequired > 0, waiter.reason == "idle",
+              fields["owner"] == waiter.owner, fields["token"] == waiter.token,
+              fields["reason"] == "idle", (fields["idle"].flatMap(Int.init) ?? 0) > 0,
+              let mtime, Date().timeIntervalSince(mtime) <= 60,
+              !FileManager.default.fileExists(atPath: pausedFile.path),
+              !FileManager.default.fileExists(atPath: leaseDir.appendingPathComponent("screen").path)
+        else { refresh(); return }
+        try FileManager.default.createDirectory(at: expediteDir, withIntermediateDirectories: true)
+        let approval = "token=\(waiter.token)\nexpires=\(Int(Date().timeIntervalSince1970) + 30)\n"
+        try approval.write(to: expediteDir.appendingPathComponent(safeOwner), atomically: true, encoding: .utf8)
         refresh()
     }
 
