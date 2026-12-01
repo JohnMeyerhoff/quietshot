@@ -38,14 +38,18 @@ final class QueueState {
     private(set) var idleSeconds = 0
 
     private let leaseDir: URL
+    private let idle: () -> Int
     private var timer: Timer?
 
-    init() {
+    init(leaseDirectory: URL? = nil, idle: @escaping () -> Int = QueueState.hidIdleSeconds, scheduled: Bool = true) {
         let env = ProcessInfo.processInfo.environment["QUIETSHOT_LEASE_DIR"]
-        leaseDir = URL(fileURLWithPath: env ?? "/tmp/quietshot-lease")
+        leaseDir = leaseDirectory ?? URL(fileURLWithPath: env ?? "/tmp/quietshot-lease")
+        self.idle = idle
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.refresh()
+        if scheduled {
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                self?.refresh()
+            }
         }
     }
 
@@ -57,7 +61,7 @@ final class QueueState {
     // MARK: Reading
 
     func refresh() {
-        idleSeconds = Self.hidIdleSeconds()
+        idleSeconds = idle()
         paused = FileManager.default.fileExists(atPath: pausedFile.path)
         holder = readHolder()
         waiters = readWaiters()

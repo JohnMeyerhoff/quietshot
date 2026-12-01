@@ -31,6 +31,14 @@
 #                  keystroke, no mouse — before granting. This is the "human is
 #                  AFK" gate: use it for anything that steals focus or types.
 #                  Default 0 (no requirement).
+#   --interrupt-key ü|ä|ö  opt-in cooperative stop, never SIGSTOP. The producer
+#                  must first prove its complete input plan excludes this key.
+#   --input-plan ascii-closed-v1  version of that checked producer contract.
+#   --ready-wait SECS  wait for registered, visible menu readiness (default 15).
+#   --generation UUID  exact-generation fence for release/renew/reentrant reserve.
+# `check --owner ID --generation UUID` returns 0 ready, 75 unavailable, 130 stop.
+# `interrupt` with the same identity latches stop and pauses queued admission.
+# See README for exported variables, heartbeat staleness and cleanup boundaries.
 #
 # A blocked reserve announces itself in `$LEASE_DIR/waiters/`, so "three agents
 # are waiting for you to stop typing for five seconds" is visible rather than
@@ -109,14 +117,12 @@ release_mutex() { rm -rf "$MUTEX"; }
 meta_get() { sed -n "s/^$1=//p" "$SLOT/meta" 2>/dev/null | tail -1 || true; }
 
 meta_rewrite_expiry() {  # <new-expiry>
-    local owner label since
-    owner="$(meta_get owner)"; label="$(meta_get label)"; since="$(meta_get since)"
+    # Preserve generation and cooperative metadata; readers see one atomic file.
     {
-        echo "owner=$owner"
-        echo "label=$label"
-        echo "since=$since"
+        sed '/^expires=/d' "$SLOT/meta"
         echo "expires=$1"
-    } > "$SLOT/meta"
+    } > "$SLOT/meta.new"
+    mv "$SLOT/meta.new" "$SLOT/meta"
 }
 
 # ------------------------------------------------------------------ waiters
@@ -205,6 +211,7 @@ reap_locked() {
 
 parse_opts() {
     OWNER=""; LABEL=""; TTL="$DEFAULT_TTL"; WAIT="$DEFAULT_WAIT"; IDLE=0
+    GENERATION=""; INTERRUPT_KEY=""; INPUT_PLAN=""; READY_WAIT=15
     REST=()
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -213,11 +220,22 @@ parse_opts() {
             --ttl)   TTL="$2";   shift 2 ;;
             --wait)  WAIT="$2";  shift 2 ;;
             --idle)  IDLE="$2";  shift 2 ;;
+            --generation) GENERATION="$2"; shift 2 ;;
+            --interrupt-key) INTERRUPT_KEY="$2"; shift 2 ;;
+            --input-plan) INPUT_PLAN="$2"; shift 2 ;;
+            --ready-wait) READY_WAIT="$2"; shift 2 ;;
             --)      shift; REST=("$@"); break ;;
             *)       die "unknown option $1" ;;
         esac
     done
     [ -n "$OWNER" ] || die "--owner is required"
+    [[ "$OWNER$LABEL" != *$'\n'* ]] || die "metadata cannot contain newlines"
+    if [ -n "$INTERRUPT_KEY" ]; then
+        case "$INTERRUPT_KEY" in ü|ä|ö) ;; *) die 'interrupt key must be ü, ä or ö' ;; esac
+        [ "$INPUT_PLAN" = ascii-closed-v1 ] || die 'interrupt requires validated ascii-closed-v1 input plan'
+    fi
+    [[ "$TTL" =~ ^[0-9]+$ && "$WAIT" =~ ^[0-9]+$ && "$IDLE" =~ ^[0-9]+$ && "$READY_WAIT" =~ ^[0-9]+$ ]] || die 'invalid seconds'
+    if [ -n "$INTERRUPT_KEY" ] && [ "$TTL" -lt 3 ]; then die 'cooperative ttl must be at least 3 seconds'; fi
 }
 
 cmd_reserve() {
@@ -226,7 +244,9 @@ cmd_reserve() {
     deadline=$(( $(now) + WAIT ))
     WAITER_SINCE=$(now)
     WAITER_TOKEN="$$:$WAITER_SINCE:$RANDOM:$RANDOM"
-    trap waiter_clear EXIT INT TERM
+    trap waiter_clear EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
     while :; do
         acquire_mutex
         reap_locked
@@ -244,7 +264,8 @@ cmd_reserve() {
             fi
             # Idle gate is checked while holding the mutex, so two waiters can
             # not both see a quiet machine and both take the slot.
-            idle_now=$(idle_seconds)
+            idle_now=0
+            if [ "$IDLE" -gt 0 ]; then idle_now=$(idle_seconds); fi
             if [ "$IDLE" -gt 0 ] && [ "$idle_now" -lt "$IDLE" ] && ! expedite_approved "$OWNER"; then
                 release_mutex
                 waiter_announce "$OWNER" "$LABEL" "$IDLE" idle
@@ -260,6 +281,9 @@ cmd_reserve() {
                 echo "label=$LABEL"
                 echo "since=$(now)"
                 echo "expires=$(( $(now) + TTL ))"
+                echo "generation=$(uuidgen)"
+                echo "interrupt_key=$INTERRUPT_KEY"
+                echo "input_plan=$INPUT_PLAN"
             } > "$SLOT/meta"
             release_mutex
             waiter_clear
@@ -267,6 +291,10 @@ cmd_reserve() {
             return 0
         fi
         if [ "$(meta_get owner)" = "$OWNER" ]; then
+            if [ -n "$(meta_get interrupt_key)" ] && [ "$GENERATION" != "$(meta_get generation)" ]; then
+                release_mutex
+                die 'cooperative lease requires exact generation for reentry'
+            fi
             # Re-entrant: same owner already holds it, extend rather than block.
             meta_rewrite_expiry "$(( $(now) + TTL ))"
             release_mutex
@@ -286,6 +314,10 @@ cmd_reserve() {
 cmd_release() {
     parse_opts "$@"
     acquire_mutex
+    if [ -d "$SLOT" ] && { [ -n "$GENERATION" ] || [ -n "$(meta_get interrupt_key)" ]; } && [ "$GENERATION" != "$(meta_get generation)" ]; then
+        release_mutex
+        die 'generation mismatch; refusing release'
+    fi
     if [ -d "$SLOT" ] && [ "$(meta_get owner)" != "$OWNER" ]; then
         local holder; holder="$(meta_get owner)"
         release_mutex
@@ -299,8 +331,16 @@ cmd_release() {
 cmd_renew() {
     parse_opts "$@"
     acquire_mutex
+    if [ -n "$GENERATION" ] && ! matching_slot; then
+        release_mutex
+        return 75
+    fi
     if [ -d "$SLOT" ] && [ "$(meta_get owner)" = "$OWNER" ]; then
-        echo "expires=$(( $(now) + TTL ))" >> "$SLOT/meta"
+        if { [ -n "$GENERATION" ] || [ -n "$(meta_get interrupt_key)" ]; } && [ "$GENERATION" != "$(meta_get generation)" ]; then
+            release_mutex
+            die 'generation mismatch; refusing renewal'
+        fi
+        meta_rewrite_expiry "$(( $(now) + TTL ))"
     fi
     release_mutex
 }
@@ -357,43 +397,127 @@ cmd_reap() {
     [ -d "$SLOT" ] || say "screen lease free"
 }
 
+# Cooperative v1: grant identity is owner + unpredictable generation. A live
+# registrar must publish ready only AFTER installing the key and visible label.
+# The first ready pins registrar for the invocation; restarting the menu cannot
+# resume a partly applied run. Interrupt is a latch, not a resumable checkpoint.
+file_get() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1 || true; }
+text_get() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | tail -1; }
+matching_slot() {
+    [ -d "$SLOT" ] && [ "$(meta_get owner)" = "$OWNER" ] && [ "$(meta_get generation)" = "$GENERATION" ]
+}
+interrupted_slot() {
+    [ "$(file_get "$SLOT/interrupt" owner)" = "$OWNER" ] &&
+    [ "$(file_get "$SLOT/interrupt" generation)" = "$GENERATION" ]
+}
+check_ready() {
+    matching_slot || return 75
+    [ "$(meta_get expires)" -gt "$(now)" ] || return 75
+    if interrupted_slot; then return 130; fi
+    local ready expiry registrar
+    # One atomic snapshot: never splice the expiry of an old acknowledgement
+    # together with the identity of a concurrently replaced file.
+    ready="$(cat "$SLOT/ready" 2>/dev/null || true)"
+    expiry="$(text_get "$ready" expires)"; registrar="$(text_get "$ready" registrar)"
+    [ "$(text_get "$ready" owner)" = "$OWNER" ] &&
+    [ "$(text_get "$ready" generation)" = "$GENERATION" ] &&
+    [ "$(text_get "$ready" key)" = "$(meta_get interrupt_key)" ] &&
+    [ -n "$registrar" ] &&
+    { [ -z "${QUIETSHOT_REGISTRAR:-}" ] || [ "$registrar" = "$QUIETSHOT_REGISTRAR" ]; } &&
+    [[ "$expiry" =~ ^[0-9]+$ ]] && [ "$expiry" -gt "$(now)" ] || return 75
+    CHECKED_REGISTRAR="$registrar"
+}
+cmd_check() { parse_opts "$@"; check_ready; }
+cmd_interrupt() {
+    parse_opts "$@"
+    acquire_mutex
+    if ! matching_slot || [ "$(meta_get expires)" -le "$(now)" ] || [ -z "$(meta_get interrupt_key)" ]; then
+        release_mutex; return 75
+    fi
+    if ! interrupted_slot; then
+        # Publish the queue decision once. A repeated signal/request for this
+        # already-canceled run must not undo a deliberate later queue Resume.
+        printf 'by=cooperative interrupt\nsince=%s\n' "$(now)" > "$PAUSED"
+        printf 'owner=%s\ngeneration=%s\nexpires=%s\nreason=human\n' "$OWNER" "$GENERATION" "$(meta_get expires)" > "$SLOT/interrupt.new"
+        mv "$SLOT/interrupt.new" "$SLOT/interrupt"
+    fi
+    rm -f "$SLOT/ready"
+    release_mutex
+}
+
 cmd_with() {
     parse_opts "$@"
     [ "${#REST[@]}" -gt 0 ] || die "with: nothing to run — put the command after --"
-    # Copy it out first: cmd_release/cmd_reserve below re-run parse_opts, which
-    # resets REST, and an emptied array under `set -u` is an unbound variable,
-    # not an empty command.
     local -a CMD=("${REST[@]}")
-
+    local ready_wait="$READY_WAIT"
     local reserve_args=(--owner "$OWNER" --ttl "$TTL" --wait "$WAIT" --idle "$IDLE")
     if [ -n "$LABEL" ]; then reserve_args+=(--label "$LABEL"); fi
+    if [ -n "$INTERRUPT_KEY" ]; then reserve_args+=(--interrupt-key "$INTERRUPT_KEY" --input-plan "$INPUT_PLAN"); fi
     cmd_reserve "${reserve_args[@]}"
-
-    # Heartbeat: renew at a third of the TTL, so a long run cannot have its
-    # lease reaped underneath it. Bounded, so a stuck heartbeat is not forever.
-    local stop="$SLOT/heartbeat.stop"
-    rm -f "$stop"
+    GENERATION="$(meta_get generation)"
+    local owner="$OWNER" generation="$GENERATION" key="$INTERRUPT_KEY" ttl="$TTL"
+    local stop="$LEASE_DIR/heartbeat-stop-$generation" hb="" child="" rc=0 signaled=0
+    # Never signal a PID obtained from disk. Own unreaped direct children only.
+    # Cooperative children receive a request and finish their paired events and
+    # cleanup before we release; TERM must not kill a helper mid-key-down.
+    with_signal() {
+        signaled=1
+        if [ -n "$key" ]; then
+            "$SELF" interrupt --owner "$owner" --generation "$generation" || true
+        elif [ -n "$child" ]; then
+            kill -TERM "$child" 2>/dev/null || true
+        fi
+    }
+    with_cleanup() {
+        trap - EXIT INT TERM HUP
+        touch "$stop"
+        if [ -n "$hb" ]; then wait "$hb" 2>/dev/null || true; fi
+        "$SELF" release --owner "$owner" --generation "$generation" || true
+        rm -f "$stop"
+    }
+    trap with_signal INT TERM HUP
+    trap with_cleanup EXIT
     (
-        waited=0
-        step=$(( TTL / 3 ))
-        if [ "$step" -lt 5 ]; then step=5; fi
-        while [ ! -f "$stop" ] && [ "$waited" -lt "$HEARTBEAT_MAX" ]; do
-            sleep "$step"; waited=$(( waited + step ))
-            if [ -f "$stop" ]; then break; fi
-            "$SELF" renew --owner "$OWNER" --ttl "$TTL" 2>/dev/null || true
+        trap - EXIT INT TERM HUP
+        elapsed=0; next=0; step=$(( ttl / 3 ))
+        if [ "$step" -lt 1 ]; then step=1; fi
+        while [ ! -f "$stop" ] && [ "$elapsed" -lt "$HEARTBEAT_MAX" ]; do
+            if [ "$elapsed" -ge "$next" ]; then
+                "$SELF" renew --owner "$owner" --generation "$generation" --ttl "$ttl" 2>/dev/null || break
+                next=$(( elapsed + step ))
+            fi
+            sleep 0.2
+            elapsed=$(( $(now) - WAITER_SINCE ))
         done
     ) &
-    local hb=$!
-
-    set +e
-    "${CMD[@]}"
-    local rc=$?
-    set -e
-
-    touch "$stop" 2>/dev/null || true
-    kill "$hb" 2>/dev/null || true
-    wait "$hb" 2>/dev/null || true
-    cmd_release --owner "$OWNER"
+    hb=$!
+    if [ -n "$key" ]; then
+        local deadline=$(( $(now) + ready_wait ))
+        while ! check_ready; do
+            if interrupted_slot || [ "$signaled" -eq 1 ]; then rc=130; break; fi
+            if [ "$(now)" -ge "$deadline" ]; then rc=75; break; fi
+            sleep 0.1
+        done
+        if [ "$rc" -ne 0 ]; then
+            say "cooperative admission refused: ready absent, expired or interrupted ($rc)"
+            with_cleanup
+            return "$rc"
+        fi
+        export QUIETSHOT_GENERATION="$generation" QUIETSHOT_OWNER="$owner" QUIETSHOT_INTERRUPT_KEY="$key"
+        export QUIETSHOT_REGISTRAR="$CHECKED_REGISTRAR"
+    fi
+    "${CMD[@]}" &
+    child=$!
+    # wait can return early after a trapped signal. Rewait the same owned child;
+    # never release the lease while its cleanup is still running.
+    while :; do
+        if wait "$child"; then rc=0; else rc=$?; fi
+        if [ "$rc" -gt 128 ] && kill -0 "$child" 2>/dev/null; then continue; fi
+        break
+    done
+    if [ -n "$key" ] && { interrupted_slot || [ "$signaled" -eq 1 ]; }; then rc=130;
+    elif [ "$signaled" -eq 1 ]; then rc=143; fi
+    with_cleanup
     return "$rc"
 }
 
@@ -403,6 +527,8 @@ case "$sub" in
     reserve) cmd_reserve "$@" ;;
     release) cmd_release "$@" ;;
     renew)   cmd_renew "$@" ;;
+    check)   cmd_check "$@" ;;
+    interrupt) cmd_interrupt "$@" ;;
     status|list) cmd_status ;;
     waiters) cmd_waiters ;;
     pause)   cmd_pause "$@" ;;

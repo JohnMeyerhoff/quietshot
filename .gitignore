@@ -7,3 +7,6 @@
 quietshot-apps.conf
 
 .DS_Store
+
+# Local Python packaging cache
+__pycache__/

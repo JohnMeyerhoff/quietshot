@@ -4,9 +4,10 @@ Small tool, few rules.
 
 ## Please send the fix back
 
-The licence (MPL-2.0) already requires that modifications to these files be
-published under the same licence. A pull request is the easy way to satisfy
-that, and it means the next person does not rediscover your bug. Even a one-line
+When distributing covered source or binaries, MPL-2.0 requires the corresponding
+covered source to remain available under its terms. It does not require private
+changes to be published or a contribution to be sent upstream. A pull request
+is welcome and means the next person does not rediscover your bug. Even a one-line
 "my app's window owner is not what I expected" note in the README's gotchas is
 worth sending.
 
@@ -35,9 +36,31 @@ is appreciated — not required beyond what the licence says.
   loud.
 - **The lease expires instead of tracking pids.** Every invocation is a fresh
   shell; a PID lock would mean nothing across them.
-- **The menu-bar app never cancels a job.** A waiter is something to look at.
-  Breaking a run half-way through from a menu leaves a half-taken screenshot and
-  no trace of why.
+- **Legacy jobs are never canceled by the menu.** The explicit cooperative
+  protocol is different: a visible, layout-verified umlaut hotkey latches a
+  generation-scoped stop request. An admitted producer finishes any started
+  key/chord pair, stops generating input, records interruption, closes only its
+  owned fixture and restores the prior front application before releasing.
+  Queue resume never resumes a partially applied run. No SIGSTOP, broad process
+  killing or event-tap/keylogging implementation is acceptable.
+
+## Cooperative interruption tests
+
+Use `bash tests/interrupt-lease.sh` for isolated lease/subprocess tests and
+`swift test --package-path menubar --scratch-path <owned-artifact-build>` for
+injected registrar/layout tests. These tests must not register a real global
+key, activate an app, inject input or change permissions. Queue tests inject
+idle state rather than inspecting the live HID service. Keep builds away from
+an already-running menu binary. Producer input plans must be closed and checked
+before lease admission; do not replace proof with an unchecked declaration.
+Set `TMPDIR` to an owned managed scratch directory and `QUIETSHOT_TEST_ROOT` to
+an owned Swift-test directory explicitly; host shell and test-driver defaults
+can differ. `bash tests/interrupt-fixture.sh no-photo` safely runs the older
+capture regression with its remaining System Events route stubbed out.
+
+Real keyboard delivery, visible menu-bar rendering, current-layout mapping and
+native cleanup are separate manual acceptance gates, not claims made by mocks.
+Never inject a bare umlaut into an unrelated editor to test the hotkey.
 
 ## Style
 

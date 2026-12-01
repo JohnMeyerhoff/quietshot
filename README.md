@@ -210,9 +210,104 @@ until you resume. For an idle-blocked job, **Process in 1 second (ignore idle)**
 approves only that live waiter once; it does not bypass pause or a held screen.
 The waiter polls about once per second and the approval expires after 30 seconds.
 
-The menu writes only human decisions (pause and a per-waiter approval); the
-lease script stays the authority on granting the screen slot. Without the
-indicator, the idle gate and lease still work normally.
+The menu writes human decisions and, for explicitly cooperative jobs, a short
+readiness acknowledgement after installing their pause key and visible label.
+The lease script stays the grant authority. Legacy jobs keep working without
+the indicator; cooperative jobs fail closed without a ready indicator.
+
+### Opt-in active-test pause: `Ü: Pause`
+
+A compatible producer can opt into cooperative interruption. The normal key is
+the actual **ü / Shift-Ü** key in the **current** keyboard layout. The closed
+alternatives are ä and ö. Only those two modifier variants of the selected key
+are registered using `RegisterEventHotKey`; ordinary typing is not monitored,
+stored or logged. Command, Control and Option combinations are not registered.
+An absent/ambiguous layout mapping or registration conflict shows **Pause
+unavailable** and does not admit input. Changing layout stops the protected run
+rather than silently binding another key. No guessed virtual key code or
+ASCII-layout fallback is used.
+
+The status item displays **Ü: Pause** before publishing readiness. Pressing the
+key (or its menu action) changes this to **Requesting stop…**, then **Stopping…**
+once the request is committed. These are not claims that cleanup has finished.
+After the holder releases, the ordinary paused-queue indicator remains. **Resume
+idle-queue** admits later, freshly validated jobs; it never continues an
+interrupted scenario or reuses its coordinates.
+
+#### Producer protocol (`ascii-closed-v1`)
+
+1. Validate the **complete** input plan before reserving, including any relaunch
+   phase and implicit workspace/navigation keys. This contract permits bounded
+   ASCII Unicode typing at virtual key 0, closed Command chords and unmodified
+   Return/Escape. Unknown future input kinds fail closed. Reject the selected
+   umlaut in typed text. The registrar also excludes virtual keys 0, Return and
+   Escape from layout selection. This is a cooperative contract, not a sandbox
+   for an untrusted producer.
+2. Only after that proof, call `quietshot-lease with --owner <id> --idle 5
+   --interrupt-key ü --input-plan ascii-closed-v1 -- <producer>`. The wrapper
+   preserves idle, held-slot, queue-pause and one-use expedite gates. It assigns
+   a fresh UUID `generation`, even for a later invocation with the same owner.
+3. The menu holds the shared `.mutex`, reads the current unexpired grant,
+   installs both key variants, synchronously sets the status-item title, then
+   atomically publishes `screen/ready`. It carries `owner`, `generation`, `key`,
+   a menu-instance `registrar` UUID and `expires` (at most three seconds ahead).
+   A common-mode timer refreshes it every half-second, including while menus
+   are open. The wrapper waits up to `--ready-wait` (default 15 seconds). Missing
+   readiness exits **75**, without dispatching the child.
+4. The wrapper exports `QUIETSHOT_OWNER`, `QUIETSHOT_GENERATION`,
+   `QUIETSHOT_INTERRUPT_KEY` and the acknowledged `QUIETSHOT_REGISTRAR`.
+   Before **every** input boundary the producer must check the current grant,
+   readiness and `screen/interrupt`. `quietshot-lease check --owner <id>
+   --generation <uuid>` is a shell implementation; native producers use the
+   same fields in-process. Read each file as one snapshot, never stitch fields
+   from different atomic replacements together. Pin the registrar: a menu
+   restart cannot authorize a partly executed old run.
+5. A callback first validates its current registration and unexpired grant,
+   then atomically publishes the root `paused` flag **before accepting the
+   press**, independently of the grant mutex (the same queue decision as the
+   menu's Pause switch). This durable handoff survives readiness expiry, owned
+   cleanup, ordinary completion and reaping of `screen`. It does not depend on
+   the menu getting another timer tick. No ordinary completion or readiness
+   loss without a human press creates this flag.
+   The per-run `screen/interrupt` (`owner`, `generation`, grant `expires`,
+   `reason=human`) still requires the mutex and an exact current-grant recheck.
+   A busy mutex retains only that per-run request for retry. Replacement/expiry
+   immediately unregisters locally and discards that pending request, never
+   writing it into a successor. A callback already stale at delivery does
+   nothing. A duplicate or retry never republishes the queue flag: deliberate
+   Resume wins without reviving the canceled original run. Shell interrupt
+   duplicates likewise preserve Resume. The per-run request is latched: its
+   recorded expiry bounds creation, **not** an automatic undo of cancellation.
+   Heartbeats and reentrant reserve preserve metadata and cannot revive it.
+   Pause acceptance is the successful durable write, not callback entry: it
+   does not retroactively revoke an admission already decided concurrently.
+   Persistence failure reports unavailable and removes readiness rather than
+   claiming acceptance. As with other local protocol writes, filesystem/OS
+   failure is outside the durable handoff guarantee.
+6. Cancellation/readiness loss stops **new** input. Finish an already-started
+   down/up pair or modifier chord, retain an explicit interrupted receipt,
+   close the owned synthetic process and restore prior focus. Exit **130** for
+   the controlled interrupted run. Cleanup is allowed after cancellation.
+   The wrapper waits for that cleanup, stops only its own heartbeat via its
+   generation-specific stop file and releases only its matching generation.
+   A TERM/INT/HUP to a cooperative wrapper requests cancellation rather than
+   signalling its child mid-key. Compatible producers must have bounded
+   lifetimes and actually check the protocol; this is not a general process
+   suspender. SIGKILL, OS failure and uncooperative children remain outside this
+   guarantee; ordinary lease expiry remains the crash fallback.
+
+Readiness is a bounded heartbeat, not an instantaneous guarantee against OS
+failure. A crashed/hung menu can leave up to three seconds of previously issued
+readiness. Registration failure never creates readiness. Real key delivery and
+actual menu-bar visibility must be accepted separately on the target machine.
+
+Integrating producers own their input dispatcher and result format. They must
+guard every input boundary, retain an interrupted outcome, and never replay a
+partially applied run. Any cleanup input must remain separately fenced to the
+original lease generation and must not overwrite a human-selected foreground.
+Closing only the owned child and observing the OS foreground result is also a
+valid cleanup strategy. Product-specific adapters and their evidence packaging
+belong in the consuming project, not in this standalone library.
 
 ## Gotchas it already knows about
 
@@ -227,11 +322,17 @@ indicator, the idle gate and lease still work normally.
 
 ## Contributing
 
+Run the standalone checks with `bash tests/check.sh /absolute/new-output`.
+See [RELEASING.md](RELEASING.md) for a source candidate verified from a fresh
+extraction, and [CHANGELOG.md](CHANGELOG.md) for pending changes.
+
 PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). If quietshot is useful to
-you, a line in your project's credits or licenses screen is appreciated (and for
-modified copies of these files, the MPL asks for it).
+you, a line in your project's credits is appreciated. Preserve the licence and
+the required notices when distributing covered software.
 
 ## License
 
-[MPL-2.0](LICENSE). Use it commercially, mix it into closed-source products; if
-you modify these files, publish those modifications under the same license.
+[MPL-2.0](LICENSE). Commercial use and inclusion in larger closed-source products
+are permitted. When distributing covered software, keep the covered source
+available under MPL-2.0 and tell recipients how to obtain it. Private changes do
+not by themselves require public publication. See the licence for the full terms.

@@ -4,13 +4,13 @@ import XCTest
 
 final class QueueStateTests: XCTestCase {
     private func fixture() throws -> (URL, QueueState, Waiter) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUIETSHOT_TEST_ROOT"] ?? NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("waiters"), withIntermediateDirectories: true)
         setenv("QUIETSHOT_LEASE_DIR", dir.path, 1)
         let waiter = Waiter(owner: "invited", label: "Invitation", idleRequired: 30,
                             waitingSeconds: 2, reason: "idle", token: "4242:100")
         try writeWaiter(waiter, in: dir)
-        return (dir, QueueState(), waiter)
+        return (dir, QueueState(leaseDirectory: dir, idle: { 17 }, scheduled: false), waiter)
     }
 
     private func writeWaiter(_ waiter: Waiter, in dir: URL) throws {
@@ -27,6 +27,7 @@ final class QueueStateTests: XCTestCase {
     func testExpediteWritesOneUseApprovalForSelectedWaiter() throws {
         let (dir, state, waiter) = try fixture()
         defer { cleanup(dir) }
+        XCTAssertEqual(state.idleSeconds, 17, "tests must use injected idle, not live HID")
         try state.expedite(waiter)
         let text = try String(contentsOf: approval(in: dir), encoding: .utf8)
         XCTAssertTrue(text.contains("token=4242:100\n"))
